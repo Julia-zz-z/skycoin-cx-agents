@@ -1,5 +1,7 @@
 package main
 
+import "sys/time"
+
 // main sets up the one AgentState and runs the root loop until the messages
 // run out: poll input, step the model, run the tools, queue the reply,
 // render. The steps keep this order on every pass, like the loop of a
@@ -9,7 +11,14 @@ func main() { global gAgentState
 	agentExecutionSetup(state)
 	for state.execution.phase != AgentExecutionPhaseDone {
 		agentExecutionInputPoll(state)
-		agentExecutionModelRoundRun(state)
+		if state.execution.ModelRoundStart() {
+			var encodeStart i64 = time.UnixNano()
+			status, reply, networkStart := state.ModelRequestSend()
+			var decodeStart i64 = time.UnixNano()
+			var parsed bool = status == 200 && agentModelReplyParse(&state.model, &reply, &state.tools)
+			state.model.TimingAdd(encodeStart, networkStart, decodeStart, time.UnixNano())
+			state.ModelReplyApply(parsed)
+		}
 		agentExecutionBuiltinToolRun(state)
 		agentExecutionReplyPush(state)
 		state.outbound.Render(state.settings.oneShot)

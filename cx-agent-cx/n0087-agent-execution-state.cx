@@ -9,3 +9,18 @@ type AgentExecutionState struct {
 	callStart i32
 	failed bool
 }
+
+// ModelRoundStart admits a round in the model request phase, within the turn limit.
+func (execution *AgentExecutionState) ModelRoundStart() (started bool) {
+	started = false
+	if execution.phase != AgentExecutionPhaseModelRequest {
+		return
+	}
+	if execution.roundCount >= AgentExecutionTurnRoundLimit {
+		execution.failed = true
+		execution.phase = AgentExecutionPhaseReplyPush
+		return
+	}
+	execution.roundCount = execution.roundCount + 1
+	started = true
+}

@@ -1,0 +1,107 @@
+package main
+
+import "sys/string"
+
+// agentModelReplyParse scans a model reply for the stop reason, text, raw
+// content blocks and tool calls. New tools begin at tools.replyCallStart.
+// A structural error or exhausted tool capacity stops the scan.
+func agentModelReplyParse(model *AgentModelExchange, reply *AgentModelResponseJsonText, tools *AgentBuiltinToolSet) (parsed bool) {
+	var bytes []ui8 = string.BytesOfString(reply.AgentModelResponseJsonTextStr)
+	var length i32 = len(bytes)
+	var depth i32 = 0
+	var expectKey bool = false
+	var rootSeen bool = false
+	var inContent bool = false
+	var inInput bool = false
+	var position i32 = 0
+	parsed = false
+	model.replyStopReason = ReplyStopReasonOther
+	model.replyText.AgentModelOutputTextStr = ""
+	model.replyBlocksWire.AgentModelResponseJsonTextStr = ""
+	tools.replyCallStart = tools.callCount
+	tools.replyCallCount = 0
+	for position < length {
+		var current ui8 = bytes[position]
+		if current == 34UB {
+			var end i32 = replyStringEndFind(reply, bytes, position + 1)
+			if end < 0 {
+				return
+			}
+			if expectKey {
+				model.replyParseState.containerKeys[depth] = replyKeyResolve(reply, position + 1, end, depth, inInput)
+				expectKey = false
+			} else if depth > 0 {
+				model.StringValueTake(reply, depth, inContent && depth >= 3, inInput, position + 1, end)
+			}
+			position = end + 1
+		} else if current == 123UB || current == 91UB {
+			if depth + 1 >= ReplyDepthLimit || expectKey {
+				return
+			}
+			depth++
+			model.replyParseState.containerKeys[depth] = ReplyKeyOther
+			if current == 123UB {
+				model.replyParseState.containerKinds[depth] = ReplyContainerKindObject
+				expectKey = true
+				if depth == 1 {
+					rootSeen = true
+				}
+				if depth == 3 && inContent {
+					model.BlockReset(position)
+				}
+				if depth == 4 && inContent && model.replyParseState.containerKeys[3] == ReplyKeyInput {
+					model.replyParseState.inputStart = position
+					inInput = true
+				}
+			} else {
+				model.replyParseState.containerKinds[depth] = ReplyContainerKindArray
+				if depth == 2 && model.replyParseState.containerKeys[1] == ReplyKeyContent {
+					inContent = true
+				}
+			}
+			position++
+		} else if current == 125UB || current == 93UB {
+			if depth < 1 {
+				return
+			}
+			var container i32 = model.replyParseState.containerKinds[depth]
+			if (current == 125UB && container != ReplyContainerKindObject) || (current == 93UB && container != ReplyContainerKindArray) {
+				return
+			}
+			if depth == 4 && inInput {
+				model.replyParseState.inputEnd = position
+				inInput = false
+			}
+			if depth == 3 && inContent && current == 125UB {
+				if !model.BlockCommit(reply, bytes, position, tools) {
+					return
+				}
+			}
+			if depth == 2 && inContent {
+				inContent = false
+			}
+			depth--
+			expectKey = false
+			position++
+		} else if current == 44UB {
+			expectKey = depth > 0 && model.replyParseState.containerKinds[depth] == ReplyContainerKindObject
+			position++
+		} else if current == 58UB || current == 32UB || current == 10UB || current == 13UB || current == 9UB {
+			position++
+		} else {
+			if expectKey || depth == 0 {
+				return
+			}
+			var scanning bool = true
+			for scanning && position < length {
+				var scanned ui8 = bytes[position]
+				if scanned == 44UB || scanned == 125UB || scanned == 93UB || scanned == 32UB || scanned == 10UB || scanned == 13UB || scanned == 9UB {
+					scanning = false
+				} else {
+					position++
+				}
+			}
+		}
+	}
+	parsed = rootSeen && depth == 0
+}

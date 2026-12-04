@@ -86,20 +86,20 @@ n0079-reply-hex-digit-parse.cx  This file holds the function replyHexDigitParse,
 n0080-reply-hex-four-parse.cx  This file holds the function replyHexFourParse, which reads the four hex digits at start, or -1.
 n0081-reply-key-resolve.cx  This file holds the function replyKeyResolve, which resolves the key from start to end at depth to a ReplyKey id.
 n0082-system-prompt-build.cx  This file holds the function systemPromptBuild, which is the system prompt of cx-agent.
-n0083-agent-model-exchange.cx  This file holds the type AgentModelExchange, which is the path to the model, the only place that reads or writes JSON, and its 23 methods.
+n0083-agent-model-exchange.cx  This file holds the type AgentModelExchange, which stores request fragments, reply parsing state, and round timings, and its 20 methods.
 n0084-agent-chat-reply.cx  This file holds the type AgentChatReply, which is one reply of the agent.
 n0085-agent-chat-reply-header-format.cx  This file holds the function agentChatReplyHeaderFormat, which is the line printed above a reply of contentByteCount bytes.
 n0086-agent-chat-reply-queue.cx  This file holds the type AgentChatReplyQueue, which is the queue of replies of the agent, and its 3 methods.
-n0087-agent-execution-state.cx  This file holds the type AgentExecutionState, which is the state of part A, the execution core: the phase of the root loop, the model rounds of the current turn, its first tool call, and whether it failed.
+n0087-agent-execution-state.cx  This file holds the type AgentExecutionState, which stores the current phase, round count, first tool call, and failure flag, and the method that starts a model round within the turn limit.
 n0088-agent-storage-recording-load.cx  This file holds the function agentStorageRecordingLoad, which loads the recording file at path into recording, for a replay.
-n0089-agent-state.cx  This file holds the type AgentState, which is the whole agent, all of its state in RAM and the only place state lives.
+n0089-agent-state.cx  This file holds the type AgentState and its methods for sending a model request and applying a parsed reply.
 n0090-agent-storage-recording-save.cx  This file holds the function agentStorageRecordingSave, which saves the lines of recording to the file at path, one at a time.
 n0091-agent-storage-load.cx  This file holds the function agentStorageLoad, which loads what a run starts from: the recording of a replay, or the ++clock-override-file values and the inbound file of live and record mode.
 n0092-agent-storage-save.cx  This file holds the function agentStorageSave, which saves the state a run leaves: the recording of a record run, the round timings, and the transcript of a one-shot run.
 n0093-agent-state-global.cx  This file holds the variable gAgentState, which is the one AgentState.
 n0094-agent-execution-setup.cx  This file holds the function agentExecutionSetup, which reads the settings, builds the tables and the request prefix once, and has AgentStorage load the recording or the inbound messages.
 n0095-agent-execution-input-poll.cx  This file holds the function agentExecutionInputPoll, which starts a turn with the next message, or ends the loop.
-n0096-agent-execution-model-round-run.cx  This file holds the function agentExecutionModelRoundRun, which sends one round to the model and reads the reply into the tool calls to run, or the final text.
+n0096-agent-model-reply-parse.cx  This file holds the function agentModelReplyParse, which scans a reply in one pass and fills the model output and tool calls.
 n0097-agent-execution-builtin-tool-run.cx  This file holds the function agentExecutionBuiltinToolRun, which runs the built-in tool calls of the last reply and adds their outputs to the conversation.
 n0098-agent-execution-reply-push.cx  This file holds the function agentExecutionReplyPush, which queues the reply of the turn, or the error reply after dropping the messages of a failed turn.
 n0099-agent-execution-finish.cx  This file holds the function agentExecutionFinish, which checks that a replay read all of its recording, has AgentStorage save the state, and in one-shot mode prints the last reply and exits 1 when it is the error reply.

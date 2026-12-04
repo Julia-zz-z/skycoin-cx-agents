@@ -136,16 +136,16 @@ carries meaning is held in a one-field struct named for what it holds, such as
 `AgentChatUserRequestText` or `AgentFileSystemPathSandboxText`, as CX takes no
 `type X str`. Only the text helpers work on plain str.
 
-`main` in `n0100-agent-main.cx` runs one loop like a game loop: poll input,
-send a model request, run the tools, queue the reply, render, in that order on
-every pass until the messages run out. Each step acts only in its own phase.
-There is no recursion, no callback and no interface; tools are dispatched on
-an integer kind.
+`main` in `n0100-agent-main.cx` polls input, sends a model request, parses and
+applies the reply, runs the tools, queues the reply, and renders. Each step
+acts only in its own phase. The terminal UI runs the same steps inside its
+loop for one typed request. The execution loops dispatch tools by integer kind.
 
-JSON exists only in `AgentModelExchange`, the path to the model. The system
-prompt and the tool schemas are escaped once at start, each message once when
-it is added, and a reply is read in one pass that keeps the assistant's
-content blocks as sent and decodes tool arguments into typed fields.
+`AgentModelExchange` keeps the system prompt and tool schemas escaped once at
+startup and each conversation entry encoded once as the agent adds the entry.
+The execution loops call `agentModelReplyParse` directly on a successful HTTP
+response. The parser reads the reply in one pass, keeps the assistant content
+blocks as sent, and decodes tool arguments into typed fields.
 
 `cx-agent-cx.test` holds the part tests and a recorded tape that the runner
 replays twice, on the old loop and on vm, and once changed by a byte.

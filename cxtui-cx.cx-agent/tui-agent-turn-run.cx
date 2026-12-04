@@ -1,5 +1,7 @@
 package main
 
+import "sys/time"
+
 // tuiAgentTurnRun runs one turn of cx-agent for a typed message: the message
 // goes into the inbound queue, so record and replay keep working, and the
 // steps of the root loop run until the turn ends.
@@ -20,9 +22,13 @@ func tuiAgentTurnRun(userRequest AgentChatUserRequestText) { global gTuiState, g
 		return
 	}
 	for state.execution.phase != AgentExecutionPhaseInputPoll {
-		var timingCountBefore i32 = state.model.timingCount
-		agentExecutionModelRoundRun(state)
-		if state.model.timingCount > timingCountBefore {
+		if state.execution.ModelRoundStart() {
+			var encodeStart i64 = time.UnixNano()
+			status, reply, networkStart := state.ModelRequestSend()
+			var decodeStart i64 = time.UnixNano()
+			var parsed bool = status == 200 && agentModelReplyParse(&state.model, &reply, &state.tools)
+			state.model.TimingAdd(encodeStart, networkStart, decodeStart, time.UnixNano())
+			state.ModelReplyApply(parsed)
 			tuiModelRoundShow(&state.model, &state.tools)
 		}
 		agentExecutionBuiltinToolRun(state)

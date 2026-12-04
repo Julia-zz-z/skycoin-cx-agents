@@ -1,5 +1,8 @@
 package main
 
+import "sys/string"
+import "sys/time"
+
 // AgentState is the whole agent, all of its state in RAM and the only
 // place state lives. Three parts work on it: the execution core (the
 // AgentExecution steps and AgentExecutionState), the recording of the host
@@ -18,4 +21,48 @@ type AgentState struct {
 	tools AgentBuiltinToolSet
 	model AgentModelExchange
 	outbound AgentChatReplyQueue
+}
+
+// ModelRequestSend builds the request forms needed for the host call mode and sends
+// the request. networkStart marks the boundary between encoding and the host call.
+func (state *AgentState) ModelRequestSend() (status i32, reply AgentModelResponseJsonText, networkStart i64) {
+	var mode i32 = state.settings.hostCallMode
+	var count i32 = state.conversation.entryCount
+	var bodyWire AgentModelRequestJsonText = AgentModelRequestJsonText{AgentModelRequestJsonTextStr: ""}
+	var bodyRecording AgentHostCallRecordingEscapedText = AgentHostCallRecordingEscapedText{AgentHostCallRecordingEscapedTextStr: ""}
+	if mode != HostCallModeReplay {
+		bodyWire = state.model.BodyWireBuild(count)
+	}
+	if mode != HostCallModeLive {
+		bodyRecording = state.model.BodyRecordingBuild(count)
+	}
+	networkStart = time.UnixNano()
+	status, reply = state.model.ModelPost(&state.recording, &state.fileSystem, &state.settings, bodyWire, bodyRecording)
+	state.model.replyHttpStatus = status
+}
+
+// ModelReplyApply selects the next phase and adds a successful model reply to the
+// conversation. The reply-push step rolls back the whole turn on failure.
+func (state *AgentState) ModelReplyApply(parsed bool) {
+	if !parsed {
+		state.execution.failed = true
+		state.execution.phase = AgentExecutionPhaseReplyPush
+		return
+	}
+	var mode i32 = state.settings.hostCallMode
+	var replyCallStart i32 = state.tools.replyCallStart
+	if state.model.replyStopReason == ReplyStopReasonToolUse && state.tools.replyCallCount > 0 {
+		var callsIndex i32 = state.conversation.EntryAppend(AgentModelConversationEntryRoleAssistant, AgentModelConversationEntryKindBuiltinToolCalls, replyCallStart, state.tools.replyCallCount)
+		state.model.EntryEncodedSet(callsIndex, state.model.AssistantBlocksEncode(), mode)
+		state.execution.phase = AgentExecutionPhaseBuiltinToolRun
+		return
+	}
+	state.tools.callCount = replyCallStart
+	if string.ByteLength(state.model.replyText.AgentModelOutputTextStr) == 0 {
+		state.execution.failed = true
+	} else {
+		var textIndex i32 = state.conversation.EntryAppend(AgentModelConversationEntryRoleAssistant, AgentModelConversationEntryKindText, 0, 0)
+		state.model.EntryEncodedSet(textIndex, state.model.AssistantTextEncode(state.model.replyText), mode)
+	}
+	state.execution.phase = AgentExecutionPhaseReplyPush
 }

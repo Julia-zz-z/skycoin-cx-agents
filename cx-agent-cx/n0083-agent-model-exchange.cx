@@ -4,22 +4,18 @@ import "sys/string"
 import "sys/osproc"
 import "sys/time"
 
-// AgentModelExchange is the path to the model, the only place that reads
-// or writes JSON. It keeps the request prefix and every message encoded
-// once, in wire form and in recording form, and decodes each reply in one
-// pass. entriesWire[i] is entry i of the AgentConversation.
+// AgentModelExchange keeps the JSON request prefix and every message
+// encoded once, in wire form and in recording form. entriesWire[i] is
+// entry i of the AgentConversation.
 // callIdsWire[i] is the id of tool call i as the reply quoted it, and
 // replyBlocksWire the content blocks of the last reply as the model sent
 // them, which the assistant message sends back unchanged.
 //
 // The request is an Anthropic Messages request. The system prompt and the
 // tool schemas are escaped once at start, each message once when it is
-// added, and a round only joins the pieces. The reply is read in one pass
-// a byte at a time with an explicit stack, so there is no recursion; the
-// body of each string is skipped with one find per closing quote. Keys
-// become ReplyKey ids as they are read, and the values the agent needs
-// are kept as byte ranges until their block closes. The reply is passed
-// by pointer along the parse.
+// added, and a round only joins the pieces. agentModelReplyParse reads the
+// reply in one pass with an explicit stack. Keys become ReplyKey ids, and
+// fields stay as byte ranges until their block closes.
 type AgentModelExchange struct {
 	prefixWire AgentModelRequestJsonText
 	prefixRecording AgentHostCallRecordingEscapedText
@@ -41,22 +37,15 @@ type AgentModelExchange struct {
 	lastRoundEndNano i64
 }
 
-// Utf8Encode encodes one code point as UTF-8.
-func (model *AgentModelExchange) Utf8Encode(point i32) (text str) {
-	if point < 128 {
-		text = model.textByteTable[point]
-	} else if point < 2048 {
-		text = string.Concatenation(model.textByteTable[192 + point / 64], model.textByteTable[128 + point % 64])
-	} else if point < 65536 {
-		text = textJoin([]str{model.textByteTable[224 + point / 4096], model.textByteTable[128 + (point / 64) % 64], model.textByteTable[128 + point % 64]})
-	} else {
-		text = textJoin([]str{model.textByteTable[240 + point / 262144], model.textByteTable[128 + (point / 4096) % 64], model.textByteTable[128 + (point / 64) % 64], model.textByteTable[128 + point % 64]})
+// ReplyStringDecode decodes the retained field. A missing field returns an
+// empty string. A field without backslashes returns the original byte range.
+func (model *AgentModelExchange) ReplyStringDecode(reply *AgentModelResponseJsonText, bytes []ui8, key i32) (text str) {
+	text = ""
+	if !model.replyParseState.valuePresent[key] {
+		return
 	}
-}
-
-// JsonDecode returns the text of the JSON string body from start to end of
-// reply. A body without a backslash is the text as it is.
-func (model *AgentModelExchange) JsonDecode(reply *AgentModelResponseJsonText, bytes []ui8, start i32, end i32) (text str) {
+	var start i32 = model.replyParseState.valueStarts[key]
+	var end i32 = model.replyParseState.valueEnds[key]
 	var rest str = string.SubstringByByteRange(reply.AgentModelResponseJsonTextStr, start, end)
 	var at i32 = string.ByteIndexOfFirstSubstring(rest, "\\")
 	text = rest
@@ -92,7 +81,23 @@ func (model *AgentModelExchange) JsonDecode(reply *AgentModelResponseJsonText, b
 					used = 12
 				}
 			}
-			text = string.Concatenation(text, model.Utf8Encode(point))
+			var encoded str = ""
+			if point < 128 {
+				encoded = model.textByteTable[point]
+			} else {
+				if point < 2048 {
+					encoded = model.textByteTable[192 + point / 64]
+				} else if point < 65536 {
+					encoded = model.textByteTable[224 + point / 4096]
+					encoded = string.Concatenation(encoded, model.textByteTable[128 + (point / 64) % 64])
+				} else {
+					encoded = model.textByteTable[240 + point / 262144]
+					encoded = string.Concatenation(encoded, model.textByteTable[128 + (point / 4096) % 64])
+					encoded = string.Concatenation(encoded, model.textByteTable[128 + (point / 64) % 64])
+				}
+				encoded = string.Concatenation(encoded, model.textByteTable[128 + point % 64])
+			}
+			text = string.Concatenation(text, encoded)
 		} else {
 			text = string.Concatenation(text, model.textByteTable[ui8.i32(code)])
 		}
@@ -121,14 +126,6 @@ func (model *AgentModelExchange) ValueKeep(key i32, start i32, end i32) {
 	model.replyParseState.valuePresent[key] = true
 }
 
-// ValueDecode decodes the kept value of key, or "" when there is none.
-func (model *AgentModelExchange) ValueDecode(reply *AgentModelResponseJsonText, bytes []ui8, key i32) (text str) {
-	text = ""
-	if model.replyParseState.valuePresent[key] {
-		text = model.JsonDecode(reply, bytes, model.replyParseState.valueStarts[key], model.replyParseState.valueEnds[key])
-	}
-}
-
 // BlockCommit takes the content block that ends at end: its raw JSON for
 // the assistant message, its text, or its tool call with the arguments
 // decoded once. It returns false when the calls are full.
@@ -141,7 +138,7 @@ func (model *AgentModelExchange) BlockCommit(reply *AgentModelResponseJsonText, 
 	model.replyBlocksWire.AgentModelResponseJsonTextStr = string.Concatenation(model.replyBlocksWire.AgentModelResponseJsonTextStr, raw.AgentModelResponseJsonTextStr)
 	var kind i32 = model.replyParseState.blockKind
 	if kind == ReplyBlockKindText {
-		model.replyText.AgentModelOutputTextStr = string.Concatenation(model.replyText.AgentModelOutputTextStr, model.ValueDecode(reply, bytes, ReplyKeyText))
+		model.replyText.AgentModelOutputTextStr = string.Concatenation(model.replyText.AgentModelOutputTextStr, model.ReplyStringDecode(reply, bytes, ReplyKeyText))
 		return
 	}
 	if kind != ReplyBlockKindToolUse {
@@ -157,7 +154,7 @@ func (model *AgentModelExchange) BlockCommit(reply *AgentModelResponseJsonText, 
 		return
 	}
 	tools.replyCallCount = tools.replyCallCount + 1
-	var name AgentBuiltinToolIdentifierName = AgentBuiltinToolIdentifierName{AgentBuiltinToolIdentifierNameStr: model.ValueDecode(reply, bytes, ReplyKeyName)}
+	var name AgentBuiltinToolIdentifierName = AgentBuiltinToolIdentifierName{AgentBuiltinToolIdentifierNameStr: model.ReplyStringDecode(reply, bytes, ReplyKeyName)}
 	tools.calls[index].name = name
 	tools.calls[index].kind = tools.KindResolve(name)
 	model.callIdsWire[index].AgentBuiltinToolCallIdentifierStr = "\"\""
@@ -168,15 +165,15 @@ func (model *AgentModelExchange) BlockCommit(reply *AgentModelResponseJsonText, 
 		tools.calls[index].inputJson.AgentBuiltinToolCallInputJsonTextStr = string.SubstringByByteRange(reply.AgentModelResponseJsonTextStr, model.replyParseState.inputStart, model.replyParseState.inputEnd + 1)
 	}
 	tools.calls[index].pathPresent = model.replyParseState.valuePresent[ReplyKeyPath]
-	tools.calls[index].path.AgentFileSystemPathSandboxTextStr = model.ValueDecode(reply, bytes, ReplyKeyPath)
+	tools.calls[index].path.AgentFileSystemPathSandboxTextStr = model.ReplyStringDecode(reply, bytes, ReplyKeyPath)
 	tools.calls[index].fileContentPresent = model.replyParseState.valuePresent[ReplyKeyFileContent]
-	tools.calls[index].fileContent.AgentFileSystemFileContentTextStr = model.ValueDecode(reply, bytes, ReplyKeyFileContent)
+	tools.calls[index].fileContent.AgentFileSystemFileContentTextStr = model.ReplyStringDecode(reply, bytes, ReplyKeyFileContent)
 	tools.calls[index].oldTextPresent = model.replyParseState.valuePresent[ReplyKeyOldString]
-	tools.calls[index].oldText.AgentFileSystemEditSearchTextStr = model.ValueDecode(reply, bytes, ReplyKeyOldString)
+	tools.calls[index].oldText.AgentFileSystemEditSearchTextStr = model.ReplyStringDecode(reply, bytes, ReplyKeyOldString)
 	tools.calls[index].newTextPresent = model.replyParseState.valuePresent[ReplyKeyNewString]
-	tools.calls[index].newText.AgentFileSystemEditReplacementTextStr = model.ValueDecode(reply, bytes, ReplyKeyNewString)
+	tools.calls[index].newText.AgentFileSystemEditReplacementTextStr = model.ReplyStringDecode(reply, bytes, ReplyKeyNewString)
 	tools.calls[index].listPrefixPresent = model.replyParseState.valuePresent[ReplyKeyPrefix]
-	tools.calls[index].listPrefix.AgentFileSystemPathSandboxTextStr = model.ValueDecode(reply, bytes, ReplyKeyPrefix)
+	tools.calls[index].listPrefix.AgentFileSystemPathSandboxTextStr = model.ReplyStringDecode(reply, bytes, ReplyKeyPrefix)
 }
 
 // StringValueTake takes a string value at depth: the stop reason, a field of
@@ -213,111 +210,6 @@ func (model *AgentModelExchange) StringValueTake(reply *AgentModelResponseJsonTe
 	if depth == 4 && inInput && key != ReplyKeyOther {
 		model.ValueKeep(key, start, end)
 	}
-}
-
-// ReplyParse reads reply in one pass. It fills the stop reason, the text,
-// the content blocks for the assistant message and the tool calls, from
-// tools.replyCallStart on. It returns false on a reply that is not valid
-// JSON of the expected shape.
-func (model *AgentModelExchange) ReplyParse(reply *AgentModelResponseJsonText, tools *AgentBuiltinToolSet) (parsed bool) {
-	var bytes []ui8 = string.BytesOfString(reply.AgentModelResponseJsonTextStr)
-	var length i32 = len(bytes)
-	var depth i32 = 0
-	var expectKey bool = false
-	var rootSeen bool = false
-	var inContent bool = false
-	var inInput bool = false
-	var position i32 = 0
-	parsed = false
-	model.replyStopReason = ReplyStopReasonOther
-	model.replyText.AgentModelOutputTextStr = ""
-	model.replyBlocksWire.AgentModelResponseJsonTextStr = ""
-	tools.replyCallStart = tools.callCount
-	tools.replyCallCount = 0
-	for position < length {
-		var current ui8 = bytes[position]
-		if current == 34UB {
-			var end i32 = replyStringEndFind(reply, bytes, position + 1)
-			if end < 0 {
-				return
-			}
-			if expectKey {
-				model.replyParseState.containerKeys[depth] = replyKeyResolve(reply, position + 1, end, depth, inInput)
-				expectKey = false
-			} else if depth > 0 {
-				model.StringValueTake(reply, depth, inContent && depth >= 3, inInput, position + 1, end)
-			}
-			position = end + 1
-		} else if current == 123UB || current == 91UB {
-			if depth + 1 >= ReplyDepthLimit || expectKey {
-				return
-			}
-			depth++
-			model.replyParseState.containerKeys[depth] = ReplyKeyOther
-			if current == 123UB {
-				model.replyParseState.containerKinds[depth] = ReplyContainerKindObject
-				expectKey = true
-				if depth == 1 {
-					rootSeen = true
-				}
-				if depth == 3 && inContent {
-					model.BlockReset(position)
-				}
-				if depth == 4 && inContent && model.replyParseState.containerKeys[3] == ReplyKeyInput {
-					model.replyParseState.inputStart = position
-					inInput = true
-				}
-			} else {
-				model.replyParseState.containerKinds[depth] = ReplyContainerKindArray
-				if depth == 2 && model.replyParseState.containerKeys[1] == ReplyKeyContent {
-					inContent = true
-				}
-			}
-			position++
-		} else if current == 125UB || current == 93UB {
-			if depth < 1 {
-				return
-			}
-			var container i32 = model.replyParseState.containerKinds[depth]
-			if (current == 125UB && container != ReplyContainerKindObject) || (current == 93UB && container != ReplyContainerKindArray) {
-				return
-			}
-			if depth == 4 && inInput {
-				model.replyParseState.inputEnd = position
-				inInput = false
-			}
-			if depth == 3 && inContent && current == 125UB {
-				if !model.BlockCommit(reply, bytes, position, tools) {
-					return
-				}
-			}
-			if depth == 2 && inContent {
-				inContent = false
-			}
-			depth--
-			expectKey = false
-			position++
-		} else if current == 44UB {
-			expectKey = depth > 0 && model.replyParseState.containerKinds[depth] == ReplyContainerKindObject
-			position++
-		} else if current == 58UB || current == 32UB || current == 10UB || current == 13UB || current == 9UB {
-			position++
-		} else {
-			if expectKey || depth == 0 {
-				return
-			}
-			var scanning bool = true
-			for scanning && position < length {
-				var scanned ui8 = bytes[position]
-				if scanned == 44UB || scanned == 125UB || scanned == 93UB || scanned == 32UB || scanned == 10UB || scanned == 13UB || scanned == 9UB {
-					scanning = false
-				} else {
-					position++
-				}
-			}
-		}
-	}
-	parsed = rootSeen && depth == 0
 }
 
 // TablesBuild builds the byte table and the JSON control escapes once.

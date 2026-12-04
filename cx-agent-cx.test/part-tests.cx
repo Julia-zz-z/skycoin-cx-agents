@@ -240,10 +240,10 @@ func testModelExchange() (failed bool) {
 	model.PrefixBuild(&settings, &tools)
 	testExpect(textStartsWith(model.prefixWire.AgentModelRequestJsonTextStr, "{\"model\":\"m\",\"max_tokens\":4096,\"system\":\"You are cx-agent"), "prefix")
 	testExpect(string.ByteIndexOfFirstSubstring(model.prefixWire.AgentModelRequestJsonTextStr, "\"run_cx\"") < 0, "no run_cx without ++code-tools-enabled")
-	var reply AgentModelResponseJsonText = AgentModelResponseJsonText{AgentModelResponseJsonTextStr: "{\"id\":\"msg\",\"content\":[{\"type\":\"text\",\"text\":\"Doing \\\"it\\\" \\u00e9\\ud83d\\ude00\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\",\"input\":{\"path\":\"/spiffs/a.cx\",\"content\":\"x \\u003c y\\n\",\"extra\":[1,{\"k\":\"v\"}]}},{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"list_dir\",\"input\":{}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":12}}"}
-	testExpect(model.ReplyParse(&reply, &tools), "parse")
+	var reply AgentModelResponseJsonText = AgentModelResponseJsonText{AgentModelResponseJsonTextStr: "{\"id\":\"msg\",\"content\":[{\"type\":\"text\",\"text\":\"Doing \\\"it\\\" \\u0041\\u00e9\\u20ac\\ud83d\\ude00\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"write_file\",\"input\":{\"path\":\"/spiffs/a.cx\",\"content\":\"x \\u003c y\\n\",\"extra\":[1,{\"k\":\"v\"}]}},{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"list_dir\",\"input\":{\"prefix\":\"\"}}],\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":12}}"}
+	testExpect(agentModelReplyParse(&model, &reply, &tools), "parse")
 	testExpectNumber(model.replyStopReason, ReplyStopReasonToolUse, "stop reason")
-	testExpectText(model.replyText.AgentModelOutputTextStr, "Doing \"it\" \303\251\360\237\230\200", "text with escapes")
+	testExpectText(model.replyText.AgentModelOutputTextStr, "Doing \"it\" A\303\251\342\202\254\360\237\230\200", "text with one- to four-byte UTF-8 escapes")
 	testExpectNumber(tools.replyCallCount, 2, "calls")
 	var first i32 = tools.replyCallStart
 	testExpectNumber(tools.calls[first].kind, AgentBuiltinToolKindWriteFile, "first kind")
@@ -253,13 +253,15 @@ func testModelExchange() (failed bool) {
 	testExpectText(tools.calls[first].inputJson.AgentBuiltinToolCallInputJsonTextStr, "{\"path\":\"/spiffs/a.cx\",\"content\":\"x \\u003c y\\n\",\"extra\":[1,{\"k\":\"v\"}]}", "raw input")
 	testExpectText(model.callIdsWire[first].AgentBuiltinToolCallIdentifierStr, "\"toolu_1\"", "quoted id")
 	testExpectNumber(tools.calls[first + 1].kind, AgentBuiltinToolKindListDirectory, "second kind")
+	testExpect(tools.calls[first + 1].listPrefixPresent, "empty prefix is present")
+	testExpectText(tools.calls[first + 1].listPrefix.AgentFileSystemPathSandboxTextStr, "", "empty prefix")
 	testExpect(textStartsWith(model.AssistantBlocksEncode().AgentModelRequestJsonTextStr, "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\""), "assistant blocks as sent")
 	var unterminated AgentModelResponseJsonText = AgentModelResponseJsonText{AgentModelResponseJsonTextStr: "{\"content\":[{\"type\":\"text\",\"text\":\"cut"}
-	testExpect(!model.ReplyParse(&unterminated, &tools), "unterminated string")
+	testExpect(!agentModelReplyParse(&model, &unterminated, &tools), "unterminated string")
 	var mismatched AgentModelResponseJsonText = AgentModelResponseJsonText{AgentModelResponseJsonTextStr: "{\"content\":[}"}
-	testExpect(!model.ReplyParse(&mismatched, &tools), "mismatched bracket")
+	testExpect(!agentModelReplyParse(&model, &mismatched, &tools), "mismatched bracket")
 	var finalReply AgentModelResponseJsonText = AgentModelResponseJsonText{AgentModelResponseJsonTextStr: "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}"}
-	testExpect(model.ReplyParse(&finalReply, &tools), "final reply")
+	testExpect(agentModelReplyParse(&model, &finalReply, &tools), "final reply")
 	testExpectNumber(model.replyStopReason, ReplyStopReasonEndTurn, "end turn")
 	testExpectText(model.replyText.AgentModelOutputTextStr, "done", "final text")
 	model.EntryEncodedSet(0, model.UserTextEncode(AgentChatUserRequestText{AgentChatUserRequestTextStr: "hi"}), HostCallModeRecord)
