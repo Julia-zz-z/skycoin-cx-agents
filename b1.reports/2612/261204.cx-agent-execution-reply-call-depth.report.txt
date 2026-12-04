@@ -1,5 +1,5 @@
 ================================================================================
-REPORT: Move cx-agent model-round control to the entry loops
+REPORT: Audit cx-agent command call stacks and move model-round control
 ================================================================================
 
 Report: 261204.cx-agent-execution-reply-call-depth.report.txt
@@ -13,10 +13,11 @@ SUMMARY
 ================================================================================
 
 The cx-agent command-line program now schedules the model round in main.
-Main calls agentModelReplyParse, the function for reading model responses.
-The compiler measured 7 calls before the fix and 6 afterward on the
-deepest path. The deepest reply path fell from 7 to 5 calls. Native replay,
-terminal replay, and server checkpoint tests passed.
+The deepest call stack fell from 7 to 6 calls. The deepest reply path
+fell from 7 to 5 calls through the response parser, agentModelReplyParse.
+The audit covers the command-line program, 6 terminal slash commands,
+7 model tools, and all 31 commands of the separate Go server client.
+Native replay, terminal replay, and server checkpoint tests passed.
 
 ================================================================================
 SOURCE AND CAUSE
@@ -25,7 +26,8 @@ SOURCE AND CAUSE
 Source repository  skycoin/skycoin-cx-agents
 Baseline           4636b913adbedde59bc4383dc03573329bbd839d
 Code change        ce854228d3b940e06fe563cf1d740c9d9c8f8464
-Local branch       codex/cx-agent-reply-call-depth
+Review branch      codex/cx-agent-reply-call-depth
+Pull request       skycoin/skycoin-cx-agents #23
 
 The eight functions in the reported sequence form seven caller-to-callee
 steps. The baseline has two equally deep paths through Unicode escape
@@ -81,8 +83,17 @@ cx-agent-cx/n0098-agent-execution-reply-push.cx:9.
 MEASUREMENT
 ================================================================================
 
-Each depth counts calls between CX functions along the longest path.
+Each depth counts calls between CX functions along one nested path.
+Sequential steps return to their caller, so their depths do not add.
 The path starts at the entry function named in the first column.
+The companion image 261204.cx-agent-call-stacks.png shows both reply
+chains and the command and tool depth tables.
+
+The before and after columns compare 4636b913 with ce854228. The upstream
+snapshot section records the separate result for main after pull request
+#22. The per-command tables isolate the dispatch selected by the command
+or tool name and use source guards to select each host-call mode. A row
+shows a longest chain under those conditions. All paths are static.
 
   Path                                            Before     After
   Command-line main, any branch                        7         6
@@ -107,6 +118,410 @@ resolved source graph. The pinned virtual-machine compiler rejects the
 terminal input routine's existing StringOfBytes operation on both trees.
 
 ================================================================================
+COMMAND-LINE EXECUTION
+================================================================================
+
+cx-agent-cx/n0100-agent-main.cx:9 is the single command-line entry.
+cx-agent reads 14 ++ arguments as configuration. Live, record, and replay
+each support a batch session or a one-shot task, and use the same main.
+Live and record accept queued requests from a file or a one-shot request.
+Replay reads the tape and checks any one-shot text against recorded input.
+A nonempty ++task defaults to live, and batch mode defaults to replay.
+Agent settings and input selection start at n0057-agent-settings-read.cx:23
+and n0091-agent-storage-load.cx:8 under cx-agent-cx/.
+
+  Stage from CLI main       Before   After   Guard or depth condition
+  Setup                          5       5   Batch input or replay tape
+  Input poll and encoding        5       5   Nonempty text without images
+  Round admission                1       1   Model request phase
+  Send or replay request         5       5   Recording image capacity branch
+  Parse response                 7       5   HTTP 200 and Unicode escape
+  Record round timing            3       2   Timing capacity failure
+  Apply response                 4       4   Final text or encoded tool entry
+  Built-in tool dispatch         6       6   File read, write, edit or list
+  Queue reply                     3       3   Reply queue capacity failure
+  Render                         3       3   Batch output
+  Finish                         5       5   One-shot transcript
+
+Before the code change, the round admission, send, parse, timing, and apply
+stages lived in agentExecutionModelRoundRun. The before column isolates
+each operation inside the wrapper. The table counts those nested calls
+from main, including the wrapper.
+
+Representative deepest paths for each stage follow. All filenames with
+numbered n-prefixes in the following two sections are under cx-agent-cx/.
+
+  Setup, batch
+    main -> agentExecutionSetup -> agentStorageLoad
+      -> AgentChatUserRequestQueue.LinesParse
+      -> AgentChatUserRequestQueue.UserRequestAdd -> agentStopFatal [5]
+    The last edge is the queue-capacity branch. Replay setup uses
+    agentStorageRecordingLoad -> AgentRecording.LinesParse -> textLineRead
+    after agentStorageLoad [5]. One-shot setup uses UserRequestAdd directly
+    under agentStorageLoad [4, including the capacity branch].
+
+  Poll and encode input
+    main -> agentExecutionInputPoll -> AgentModelExchange.UserRequestEncode
+      -> AgentModelExchange.UserTextEncode -> AgentModelExchange.JsonQuote
+      -> textReplaceAll [5]
+    Image references skip UserTextEncode [4]. The input acquisition path
+    is separate. After main -> agentExecutionInputPoll, live calls
+    AgentChatUserRequestQueue.UserRequestTake [2]. Record extends the same
+    stack with recordingFieldEscape -> textReplaceAll [4]. Replay extends
+    the stack with AgentRecording.Take -> textStartsWith [4].
+
+  Admit a round
+    main -> AgentExecutionState.ModelRoundStart [1]
+    The 20-round guard or a different phase skips the remaining model steps.
+
+  Send the request
+    main -> AgentState.ModelRequestSend -> AgentModelExchange.ModelPost
+    Live extends the stack with AgentFileSystem.TextWrite [3] and starts
+    the host posting process. Record without image metadata extends the
+    stack with recordingFieldEscape -> textReplaceAll [4]. Recording image
+    metadata reaches ImageRecordsAppend -> AgentRecording.Append
+    -> agentStopFatal [5] on tape capacity. Replay extends the stack with
+    AgentRecording.Take -> textStartsWith [4] to compare the tape, tied
+    with AgentRecording.KindSkip -> AgentRecording.KindPeek [4].
+
+  Parse the response
+    main -> agentModelReplyParse -> AgentModelExchange.BlockCommit
+      -> AgentModelExchange.ReplyStringDecode -> replyHexFourParse
+      -> replyHexDigitParse [5]
+    HTTP status other than 200 skips the parser. A plain field without an
+    escape stops at ReplyStringDecode [3]. Parsing runs before applying.
+
+  Time the round and apply the reply
+    main -> AgentModelExchange.TimingAdd -> agentStopFatal [2 on capacity]
+    main -> AgentState.ModelReplyApply
+      -> AgentModelExchange.AssistantTextEncode -> AgentModelExchange.JsonQuote
+      -> textReplaceAll [4]
+    With recorded tool calls, the apply tail is EntryEncodedSet
+    -> recordingFieldEscape -> textReplaceAll [4]. Failed rounds return
+    directly from ModelReplyApply [1] and proceed to reply queuing.
+
+  Run tools and encode their results
+    main -> agentExecutionBuiltinToolRun -> AgentBuiltinToolSet.CallRun
+    The tool table gives every dispatch tail. After tool calls return,
+    result encoding runs in a sibling stack under agentExecutionBuiltinToolRun
+    through AgentModelExchange.BuiltinToolCallOutputsEncode
+    -> AgentModelExchange.JsonQuote -> textReplaceAll [4].
+
+  Queue, render, and finish
+    main -> agentExecutionReplyPush -> AgentChatReplyQueue.ReplyPush
+      -> agentStopFatal [3 on capacity]
+    main -> agentExecutionReplyPush -> AgentConversation.TurnRollback [2]
+    main -> AgentChatReplyQueue.Render -> agentChatReplyHeaderFormat
+      -> textJoin [3 in batch]. One-shot rendering returns at Render [1].
+    main -> agentExecutionFinish -> agentStorageSave
+      -> AgentChatReplyQueue.TranscriptFormat -> agentChatReplyHeaderFormat
+      -> textJoin [5 for an enabled one-shot transcript]
+    The other finish routes save the tape through agentStorageRecordingSave
+    -> AgentFileSystem.StreamWrite [4] or write timings with
+    AgentModelExchange.RoundTimingsFormat -> textJoin [4]. Replay checks
+    completeness through AgentRecording.FinishCheck -> agentStopFatal [3
+    on mismatch]. Finish prints the final one-shot output and exit status.
+
+Stage evidence comes from n0094-agent-execution-setup.cx:8,
+n0095-agent-execution-input-poll.cx:4, n0087-agent-execution-state.cx:14,
+n0089-agent-state.cx:28, n0083-agent-model-exchange.cx:350,
+n0097-agent-execution-builtin-tool-run.cx:5,
+n0098-agent-execution-reply-push.cx:5 and n0099-agent-execution-finish.cx:9.
+
+All CX argument names and their call-stack effects follow.
+
+  ++task                   One-shot input, finish and exit status
+  ++host-calls             Live, record or replay branches
+  ++recording-file         Replay load or record save
+  ++inbound-file           Live or record batch input
+  ++clock-override-file    Optional clock file loading
+  ++host-client-command    Host process for model posting and directory list
+  ++model-backend-url      Request endpoint and replay comparison
+  ++model-name             Model name in request and tape
+  ++code-tools-enabled     Advertise run_cx and check when named
+  ++code-tool-command      Host process for run_cx and check
+  ++transcript-file        One-shot transcript branch at finish
+  ++round-timings-file     Round timing artifact branch at finish
+  ++replay-file-writes     Optional workspace write after tape comparison
+  ++image-paths            Request references and recording metadata branch
+
+================================================================================
+TERMINAL COMMANDS
+================================================================================
+
+The terminal entry calls tuiSessionRun from cxtui-cx.cx-agent's main.
+Command resolution, prompt writing, and input reading each reach depth 2
+from terminal main. Each runs separately from the selected command.
+The table includes every command recognized by tuiCommandResolve plus
+the blank-input, general-input and end-of-input paths.
+
+  Command or input       Before   After   Effect
+  /help                       4       4   Print help
+  /clear                      1       1   Clear screen with builtin printf
+  /programs                   4       4   List example programs
+  /cx                         5       5   Read and run typed CX source
+  /run FILE                   5       5   Read and run a CX source file
+  /quit                     4-7     4-7   Active-queue shutdown
+  End of input              4-7     4-7   Same shutdown as /quit
+  Blank or whitespace         1       1   Skip dispatch and re-prompt
+  Other input                 9       8   Run an agent turn
+
+The following dispatch tails start after main -> tuiSessionRun.
+
+  /help      -> tuiHelpPrint -> tuiLinePrint -> textJoin
+  /clear     -> CX builtin printf, outside the CX function-edge count
+  /programs  -> tuiProgramExamplesList -> textLinesSplit -> textLineRead
+             -> tuiProgramExamplesList -> tuiLinePrint -> textJoin (tie)
+  /cx        -> tuiProgramTypedRun -> tuiProgramSourceRun
+                -> tuiLinePrint -> textJoin
+  /run FILE  -> tuiProgramFileRun -> tuiProgramSourceRun
+                -> tuiLinePrint -> textJoin
+  Blank      No dispatch callee.
+  Other      -> tuiAgentTurnRun, then use the ordinary-turn stacks below.
+
+/run FILE can stop earlier through tuiProgramFileRun -> tuiLinePrint
+-> textJoin [4] if file reading fails. Both program commands call a
+compiler operation through tuiProgramSourceRun. The supplied program has
+a separate call graph. Bare /run and unrecognized slash inputs reach the
+agent-turn path. The resolver defines no command aliases.
+
+Ordinary turns prefix the CLI execution paths with the session and turn
+functions. Therefore, request send reaches 7 on image-recording capacity,
+reply parse reaches 7, and applying a reply reaches 6. The deepest
+remaining branch reaches 8. Its full stack follows.
+
+  main -> tuiSessionRun -> tuiAgentTurnRun -> agentExecutionBuiltinToolRun
+    -> AgentBuiltinToolSet.CallRun -> AgentBuiltinToolSet.ReadFileRun
+    -> AgentWorkspace.Read -> recordingFieldEscape -> textReplaceAll
+
+Round display separately reaches 5 through tuiModelRoundShow
+-> tuiLinePrint -> textJoin after tuiAgentTurnRun. Input poll and encoding
+reach 7, reply queue 5 and render 5. The two baseline reply paths reach 9
+through main -> tuiSessionRun -> tuiAgentTurnRun, then the baseline
+wrapper and parser chains shown in SOURCE AND CAUSE.
+
+/quit and terminal end of input leave the loop and call
+tuiAgentUserRequestQueueEnd. For an active queue, the stack starts at
+main -> tuiSessionRun -> tuiAgentUserRequestQueueEnd
+-> agentExecutionInputPoll -> AgentChatUserRequestQueue.UserRequestTake.
+Live stops at depth 4. Record appends inbound-end at depth 5 on success.
+Normal replay takes inbound-end via AgentRecording.Take -> textStartsWith
+[6]. An early quit can consume the next taped inbound and encode the text
+instead, reaching 7 via the input-encoding path. Finish then rejects the
+incomplete tape. An already-finished queue skips the extra poll.
+
+The resolver and dispatch are at cxtui-cx/tui-021-command-resolve.cx:7
+and cxtui-cx/tui-022-session-run.cx:15. Turn and shutdown functions start
+at cxtui-cx.cx-agent/tui-agent-turn-run.cx:8 and
+cxtui-cx.cx-agent/tui-agent-user-request-queue-end.cx:5.
+
+================================================================================
+MODEL TOOL COMMANDS
+================================================================================
+
+The 7 tools and the unknown-name fallback share this CLI dispatch prefix.
+For a terminal agent turn, add two calls for the session and turn loops.
+The pinned compiler gave the same per-tool depths on both revisions.
+
+  main -> agentExecutionBuiltinToolRun -> AgentBuiltinToolSet.CallRun
+
+  Name                    Live   Record   Replay
+  get_current_time           4       5*       5
+  read_file                  6        6       6
+  write_file                 6        6       6
+  edit_file                  6        6       6
+  list_dir                   6        6       6
+  run_cx                     4        5       5
+  check                      4        5       5
+  Unknown or disabled        3        3       3
+
+  get_current_time
+    Live    -> clockTimestampFormat -> textTwoDigitsFormat
+    Record  -> AgentClock.SecondsRead -> AgentRecording.Append
+               -> agentStopFatal [*tape capacity failure, 4 on success]
+    Replay  -> AgentClock.SecondsRead -> AgentRecording.Take
+               -> textStartsWith
+
+  read_file   -> AgentBuiltinToolSet.ReadFileRun -> AgentWorkspace.Read
+  write_file  -> AgentBuiltinToolSet.WriteFileRun -> AgentWorkspace.Write
+  edit_file   -> AgentBuiltinToolSet.EditFileRun -> AgentWorkspace.Read
+                or AgentWorkspace.Write, called sequentially when applicable
+    Each extends the stack in live mode with
+    filePathLocalize -> textStartsWith. Record and replay can reach
+    recordingFieldEscape -> textReplaceAll. Replay can also reach
+    AgentRecording.Take -> textStartsWith. Writes reach the filesystem
+    during replay only when enabled by ++replay-file-writes=1.
+
+  list_dir -> AgentBuiltinToolSet.ListDirectoryRun -> AgentWorkspace.List
+    Live    -> AgentFileSystem.List -> textJoin
+    Record  -> recordingFieldEscape -> textReplaceAll
+    Replay  -> AgentRecording.Take -> textStartsWith
+
+  run_cx and check each call AgentBuiltinToolSet.CodeToolRun.
+    Live    -> AgentFileSystem.TextWrite or textJoin
+    Record  -> recordingFieldEscape -> textReplaceAll
+    Replay  -> recordingFieldEscape -> textReplaceAll
+               or AgentRecording.Take -> textStartsWith
+    Both names require enabling through ++code-tools-enabled. Live and
+    record can start a host process. Replay uses a recorded result.
+
+  Unknown or disabled -> textJoin, which formats the fallback error.
+
+Tool dispatch starts at n0075-agent-builtin-tool-set.cx:82. Workspace
+paths are in n0067-agent-workspace.cx:26 and clock paths in
+n0060-agent-clock.cx:29. The preceding numbers count dispatch. Tool output
+encoding runs separately as shown in COMMAND-LINE EXECUTION.
+
+================================================================================
+GO SERVER CLIENT COMMANDS
+================================================================================
+
+The Go client exposes 31 named commands registered in
+agent-server-cli-main-go/commands.go:14. The table follows each stack
+to the HTTP send function on both revisions. Each command starts at
+main -> cliMain -> the handler in the second column. The client binds
+the handler before invoking the handler. Each API method shown is on
+api.Client. Depth counts Go calls up to Client.Send in this table.
+
+  Command         Handler           API method        Calls to Send
+  agent list      agentList         AgentList                     5
+  agent show      agentShow         AgentShow                     5
+  backend list    backendList       BackendList                   5
+  cache clear     cacheClear        CacheClear                    5
+  cache show      cacheShow         CacheShow                     5
+  check           check             RunCheck                      5
+  check show      checkShow         CheckShow                     5
+  diff            diffShow          RunDiff                       5
+  export          runExport         RunExport                     4
+  file get        fileGet           FileRead                      4
+  file ls         fileList          FileList                      5
+  file put        filePut           FileWrite                     4
+  file rm         fileRemove        FileDelete                    5
+  import          runImport         RunImport                     4
+  log             logShow           RunEvents                     5
+  ops             operationsShow    RunOperations                 5
+  replay          replay            RunReplay                     5
+  revert          revert            RunRevert                     5
+  run list        runList           RunList                       5
+  run pause       runPause          RunPause                      5
+  run resume      runResume         RunResume                     5
+  run rm          runRemove         RunDelete                     5
+  run send        runSend           RunSend                       5
+  run show        runShow           RunShow                       5
+  run start       runStart          RunStart                      5
+  run stop        runStop           RunStop                       5
+  sandbox create  sandboxCreate     SandboxCreate                 5
+  sandbox delete  sandboxDelete     SandboxDelete                 5
+  sandbox list    sandboxList       SandboxList                   5
+  sandbox show    sandboxShow       SandboxShow                   5
+  server          serverShow        ServerShow                    5
+
+The common tail is handler -> API method -> Client.call -> Client.Send.
+File get, file put, export and import skip Client.call. Diff uses
+Client.textGet in place of Client.call for both RunDiff and RunOperationDiff
+(-op SEQ). Log adds (*cli).logStream before RunEvents, which calls Send
+directly. Ops with a sequence selects RunOperationShow. Run start and
+run send with -follow make a separate logStream call after the initial
+request. The alternate paths reach 5 calls each. Help or no command
+reaches main -> cliMain -> commandsHelp [2] and never reaches HTTP.
+An unknown command returns from cliMain after commandFind [2].
+
+Go references include agent-server-cli-main-go/main.go:38,
+agent-server-cli-main-go/commands.go:277, agent-server-api-go/client.go:96,
+and agent-server-api-go/runs.go:416,471,583. The Go HTTP boundary starts
+with net/http.Client.Do inside Client.Send.
+
+The production server registers femtoclaw, mimiclaw, and zclaw through
+agent-server-main-go/agents.go:15. TestTurnRunnerTapeIdentity temporarily
+registers cx-agent at agent-server-main-go/turnrunner_test.go:72. The test
+compares both execution mechanisms under that registration. The 31 Go
+commands describe the server client and its HTTP boundary.
+
+================================================================================
+UPSTREAM MAIN AFTER THE STATE MANAGER CHANGE
+================================================================================
+
+Upstream pull request #22 merged at 1acac09f during the report expansion.
+The merge introduces per-type storage managers and renumbers the CX files.
+Pull request #23 now conflicts with main in the code touched by both
+changes. The measured PR #23 fix is still at ce854228.
+
+The same pinned compiler measures current main at 7 CLI calls and
+754 bytes of virtual-machine stack demand. The terminal source graph
+reaches 9 calls. Reply parsing still reaches 7 from CLI main and 9 from
+terminal main, through both original Unicode branches. Built-in file
+tools now tie the longest reply stack through the storage managers.
+
+  Current CLI stage in main          Maximum   Example final functions
+  Initialize state managers                2   AgentChatUserRequestMgn.Init
+  Set up state                             6   Tape store manager operations
+  Poll and encode an inbound request       5   JsonQuote -> textReplaceAll
+  Run a model round                        7   Hex escape decoding
+  Run built-in tools                       7   Storage manager operations
+  Queue reply                              5   Conversation-entry rollback
+  Render                                   3   Header formatting
+  Finish                                   5   One-shot transcript
+
+One new 7-call path reaches the recording-line manager during file replay.
+
+  main -> agentExecutionBuiltinToolRun -> AgentBuiltinToolSet.CallRun
+    -> AgentBuiltinToolSet.ReadFileRun -> AgentWorkspace.Read
+    -> AgentRecording.Take -> AgentHostCallRecordingLineMgn.Get
+    -> agentGidIndexRead
+
+Each terminal slash command keeps the same dispatch path as the baseline.
+Help and programs reach 4. Typed and file programs reach 5. Clear and
+blank take 1 at dispatch. Quit and end of input share a shutdown path with
+a static maximum of 7, now through the recording-line manager. Live
+shutdown reaches 4 with an empty queue or 5 when releasing pending queue
+entries. Record ends through AgentRecording.Append
+-> AgentHostCallRecordingLineMgn.Alloc -> agentGidCompose [7]. Replay
+ends through AgentRecording.Take -> AgentHostCallRecordingLineMgn.Get
+-> agentGidIndexRead [7]. Ordinary input reaches 9 through the model
+parser or a built-in file tool. Both terminal loops still add 2 calls
+to the CLI tool paths.
+
+  Current model tool       Live   Record   Replay
+  get_current_time           5*       6        6
+  read_file                   7       7        7
+  write_file                  7       7        7
+  edit_file                   7       7        7
+  list_dir                    7       7        7
+  run_cx                      5       6        6
+  check                       5       6        6
+  Unknown or disabled         3       3        3
+
+All current file-tool paths keep their individual dispatch handler and
+workspace function. Every mode can extend the workspace function with
+AccessLogAppend -> AgentWorkspaceFileAccessLogEntryMgn.Alloc
+-> agentGidCompose [7]. Record has a tied route via AgentRecording.Append
+-> AgentHostCallRecordingLineMgn.Alloc -> agentGidCompose. Replay has a tied
+route via AgentRecording.Take -> AgentHostCallRecordingLineMgn.GidOfSlot
+-> agentGidCompose. Edit uses the read and write paths in sequence.
+
+* The live clock reaches 5 with overrides through AgentClock.SecondsRead
+-> AgentClockOverrideMgn.GidOfSlot -> agentGidCompose after CallRun.
+Without overrides the live clock reaches 4. The live run_cx and check
+paths reach 5 from CallRun through AgentBuiltinToolSet.CodeToolRun
+-> AgentBuiltinToolDefinitionMgn.GidOfSlot -> agentGidCompose. In record
+and replay, the clock and code-tool handlers reach 6 through the same
+recording-manager tails. The unknown or disabled fallback continues to
+use textJoin [3]. Tool result encoding remains a separate 4-call path.
+
+The upstream file-tool maximum comes from calls outside reply parsing.
+Shortening the upstream parser alone would leave the file-tool depth at 7.
+Current manager call sites include cx-agent-cx/n0080-agent-workspace.cx:12,
+cx-agent-cx/n0067-agent-recording.cx:84 and
+cx-agent-cx/n0096-agent-builtin-tool-set.cx:189.
+
+The compiler counted 162 callables from main and 414 distinct
+caller-callee pairs. The PR #23 code reaches 97 callables and 202 pairs,
+with a separate zero-edge generated initializer in both measurements.
+Current entry points are cx-agent-cx/n0135-agent-main.cx:7 and
+cxtui-cx.cx-agent/n0135-agent-main.cx. The model-round wrapper remains at
+cx-agent-cx/n0131-agent-execution-model-round-run.cx:8.
+
+================================================================================
 VERIFICATION
 ================================================================================
 
@@ -124,6 +539,28 @@ bytes of the cx-agent transcript. The Go server's TestTurnRunnerTapeIdentity
 passed all 4 cx-agent cases across both execution modes, with and without
 checkpoint resume. The test compared recordings, output, exit codes, and
 workspace contents from subprocess and in-process execution.
+
+A separate terminal run covered all 6 slash commands, a missing /run
+file, and blank input. Baseline and refactored programs both exited 0 and
+produced the same 1,107 bytes. Immediate end of input also exited 0.
+Quitting early during replay returned exit 3 with an incomplete-tape
+error. The existing terminal replay covers ordinary agent turns.
+
+Six direct CLI fixtures on the refactored code covered live, record, and
+replay in one-shot and batch modes. A local stub supplied the HTTP reply.
+Each input shape produced identical output across modes. One-shot
+transcripts matched, timing rows equaled the number of requests, and
+replay made no calls to the posting process.
+
+The compiler-resolved graph and source guards verified the terminal
+dispatch and all 24 combinations of model tool or fallback and host
+mode. go run ./agent-server-cli-main-go help printed 31 command entries
+and 35 route occurrences, representing 33 distinct method/path pairs.
+
+The current upstream terminal build matched both the 1,107-byte command
+session and the 3,231-byte checked-in replay. Record and replay both
+completed on immediate end of input. Early quit still rejected an
+incomplete replay.
 
 Separate replay checks injected a 503 response or a mismatched delimiter
 after the first tool round. Both executors produced the standard error
@@ -149,8 +586,7 @@ retained field ends sooner. A scratch parser check reproduced the bounds
 error at both revisions. See cx-agent-cx/n0083-agent-model-exchange.cx:74
 and :104. The decoder refactor preserved the existing escape behavior.
 
-The source fix and report are on a local branch. The authenticated GitHub
-account has read access to skycoin/skycoin-cx-agents.
+The code fix and the expanded audit are in pull request #23.
 
 ================================================================================
 COMMANDS USED
@@ -167,6 +603,8 @@ awk
 cx
 cmp
 diff
+node
+sips
 
 ================================================================================
 END REPORT
