@@ -1,0 +1,173 @@
+================================================================================
+REPORT: Move cx-agent model-round control to the entry loops
+================================================================================
+
+Report: 261204.cx-agent-execution-reply-call-depth.report.txt
+Repo:   skycoin-cx-agents
+Author: Julia-zz-z
+Model:  GPT-6.OpenAI
+Date:   2026-12-04
+
+================================================================================
+SUMMARY
+================================================================================
+
+The cx-agent command-line program now schedules the model round in main.
+Main calls agentModelReplyParse, the function for reading model responses.
+The compiler measured 7 calls before the fix and 6 afterward on the
+deepest path. The deepest reply path fell from 7 to 5 calls. Native replay,
+terminal replay, and server checkpoint tests passed.
+
+================================================================================
+SOURCE AND CAUSE
+================================================================================
+
+Source repository  skycoin/skycoin-cx-agents
+Baseline           4636b913adbedde59bc4383dc03573329bbd839d
+Code change        ce854228d3b940e06fe563cf1d740c9d9c8f8464
+Local branch       codex/cx-agent-reply-call-depth
+
+The eight functions in the reported sequence form seven caller-to-callee
+steps. The baseline has two equally deep paths through Unicode escape
+decoding. Both start with the model-round wrapper and the parser method.
+
+  main -> agentExecutionModelRoundRun -> AgentModelExchange.ReplyParse
+    -> BlockCommit -> ValueDecode -> JsonDecode
+       -> Utf8Encode -> textJoin
+       -> replyHexFourParse -> replyHexDigitParse
+
+The wrapper owns request assembly and posting, status handling, timing,
+parsing, and reply application, so both decoder branches run under an extra
+execution call. The decoder separates retained-field lookup, escape
+decoding, and UTF-8 assembly across three calls. Removing only textJoin
+would leave the equally deep four-hex-digit decoding branch.
+
+Baseline evidence includes cx-agent-cx/n0100-agent-main.cx:12,
+cx-agent-cx/n0096-agent-execution-model-round-run.cx:33, and
+cx-agent-cx/n0083-agent-model-exchange.cx:45,59,125,135,222.
+
+================================================================================
+CHANGE
+================================================================================
+
+The command-line main starts a round, sends the request, calls
+agentModelReplyParse on status 200, records timings, and applies the reply.
+The terminal UI performs the same sequence in the loop for a typed request
+and displays the round before tool execution. ModelRoundStart enforces the
+20-round limit. ModelReplyApply records an assistant entry and selects the
+tool or reply phase. On failure, agentExecutionReplyPush restores the
+conversation and tool calls to the start of the turn.
+
+The parser scans one response with an explicit container stack. BlockCommit
+keeps raw content blocks and quoted tool identifiers, and decodes the
+fields used by built-in tools. ReplyStringDecode combines field lookup,
+escape decoding, and UTF-8 assembly in one function. Presence flags still
+distinguish an omitted argument from an explicitly empty string.
+
+The deepest parser path now reads as follows from the command-line entry.
+
+  main -> agentModelReplyParse -> BlockCommit -> ReplyStringDecode
+    -> replyHexFourParse -> replyHexDigitParse
+
+Changed entry points are cx-agent-cx/n0100-agent-main.cx:14 and
+cxtui-cx.cx-agent/tui-agent-turn-run.cx:25. Parser and decoder code starts
+at cx-agent-cx/n0096-agent-model-reply-parse.cx:8 and
+cx-agent-cx/n0083-agent-model-exchange.cx:42. Round admission and reply
+application are in cx-agent-cx/n0087-agent-execution-state.cx:14 and
+cx-agent-cx/n0089-agent-state.cx:46. Turn rollback is in
+cx-agent-cx/n0098-agent-execution-reply-push.cx:9.
+
+================================================================================
+MEASUREMENT
+================================================================================
+
+Each depth counts calls between CX functions along the longest path.
+The path starts at the entry function named in the first column.
+
+  Path                                            Before     After
+  Command-line main, any branch                        7         6
+  Command-line main, through reply parsing              7         5
+  Terminal UI main, any branch                         9         8
+  Terminal UI main, through reply parsing               9         7
+  Parser function, any branch                          5         4
+
+The deepest command-line paths now run built-in tools. One example is
+main -> agentExecutionBuiltinToolRun -> AgentBuiltinToolSet.CallRun ->
+ReadFileRun -> AgentWorkspace.Read -> recordingFieldEscape -> textReplaceAll.
+The terminal program adds the session and turn-loop calls before tool
+dispatch.
+
+The compiler revision pinned in go.mod, 74b97920f413, resolved direct call
+targets for both trees. A scratch probe used ProgramCompile, then built the
+graph from resolved call sites with CallGraphBuild. The command-line result
+also matched the graph from ExecutorLower, the compiler step for the virtual
+machine. The compiler's calculated peak virtual-machine stack demand fell
+from 657 to 594 bytes out of 1,048,576. The terminal depth comes from the
+resolved source graph. The pinned virtual-machine compiler rejects the
+terminal input routine's existing StringOfBytes operation on both trees.
+
+================================================================================
+VERIFICATION
+================================================================================
+
+make cx built the pinned compiler. TESTS=cx-agent/ make test passed 10
+component checks, the 100-file layout check, and 3 replay checks. The
+component suite covers 1-, 2-, 3-, and 4-byte Unicode output, tool field
+presence, raw input, and malformed delimiters. Both native executors
+matched the 997-byte replay output. A deliberately diverging request
+stopped at the expected tape record. The macOS C reference builds used
+CPATH=/opt/homebrew/opt/cjson/include and
+LIBRARY_PATH=/opt/homebrew/opt/cjson/lib.
+
+make test-tui matched all 4 terminal transcripts, including all 3,231
+bytes of the cx-agent transcript. The Go server's TestTurnRunnerTapeIdentity
+passed all 4 cx-agent cases across both execution modes, with and without
+checkpoint resume. The test compared recordings, output, exit codes, and
+workspace contents from subprocess and in-process execution.
+
+Separate replay checks injected a 503 response or a mismatched delimiter
+after the first tool round. Both executors produced the standard error
+reply and exit code 1. A second turn after the 503 accepted the expected
+request byte for byte and completed on both executors.
+
+make check-names exited 2 on the baseline and the change. The same 212
+tracked Go naming findings appeared in both runs. The change edits CX
+source and related documentation. git diff --check passed.
+
+================================================================================
+ADDITIONAL FINDINGS
+================================================================================
+
+The reply scanner checks container nesting and capacity and extracts
+specific model fields. The scanner skips a colon token and scans unquoted
+scalars to the next separator. Full JSON grammar validation remains a
+separate concern. See cx-agent-cx/n0096-agent-model-reply-parse.cx:84.
+
+A truncated Unicode escape can stop the CX virtual machine with a string
+bounds error. The decoder advances six bytes for the escape even when the
+retained field ends sooner. A scratch parser check reproduced the bounds
+error at both revisions. See cx-agent-cx/n0083-agent-model-exchange.cx:74
+and :104. The decoder refactor preserved the existing escape behavior.
+
+The source fix and report are on a local branch. The authenticated GitHub
+account has read access to skycoin/skycoin-cx-agents.
+
+================================================================================
+COMMANDS USED
+================================================================================
+
+git
+rg
+cat
+gh
+bash
+make
+go
+awk
+cx
+cmp
+diff
+
+================================================================================
+END REPORT
+================================================================================
